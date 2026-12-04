@@ -13,6 +13,7 @@ import {
   Text,
 } from 'npm:@react-email/components@0.0.22'
 import type { TemplateEntry } from './registry.ts'
+import { telHref } from '../phone.ts'
 
 interface Props {
   fullName?: string
@@ -43,7 +44,7 @@ const Email = ({ fullName, email, phone, message }: Props) => (
             <>
               <Text style={label}>Phone</Text>
               <Text style={value}>
-                <Link href={`tel:${phone}`} style={link}>{phone}</Link>
+                {telHref(phone) ? <Link href={telHref(phone)!} style={link}>{phone}</Link> : phone}
               </Text>
             </>
           ) : null}

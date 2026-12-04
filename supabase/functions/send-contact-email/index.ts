@@ -1,7 +1,16 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { Resend } from "https://esm.sh/resend@2.0.0";
+import { telHref } from "../_shared/phone.ts";
 
 const resend = new Resend(Deno.env.get("RESEND_API_KEY"));
+
+const escapeHtml = (value: unknown): string =>
+  String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -51,6 +60,16 @@ const handler = async (req: Request): Promise<Response> => {
     const fullName = `${firstName}${lastName ? " " + lastName : ""}`.trim();
     console.log("Sending contact form email for:", fullName, email, "source:", source);
 
+    const safeFirstName = escapeHtml(firstName);
+    const safeFullName = escapeHtml(fullName);
+    const safeEmail = escapeHtml(email);
+    const safeMessage = escapeHtml(message);
+    const safeStyle = escapeHtml(style);
+    const phoneHref = telHref(phone);
+    const phoneHtml = phoneHref
+      ? `<a href="${escapeHtml(phoneHref)}" style="color: #B8860B;">${escapeHtml(phone)}</a>`
+      : escapeHtml(phone);
+
     // Send notification email to the team
     const teamEmailResponse = await resend.emails.send({
       from: "Beau Monde Builders <onboarding@resend.dev>",
@@ -65,19 +84,19 @@ const handler = async (req: Request): Promise<Response> => {
           ${isStyleBook && style ? `
           <div style="background: #f4efe4; padding: 24px 30px; margin-bottom: 20px; border-left: 3px solid #B8860B;">
             <p style="margin: 0; color: #555; font-size: 12px; letter-spacing: 0.2em; text-transform: uppercase;">Style of Interest</p>
-            <p style="margin: 8px 0 0; color: #0f2a3d; font-size: 22px;">${style}</p>
+            <p style="margin: 8px 0 0; color: #0f2a3d; font-size: 22px;">${safeStyle}</p>
           </div>` : ""}
 
           <div style="background: #f9f9f9; padding: 30px; margin-bottom: 30px;">
             <h2 style="color: #333; font-size: 18px; margin-bottom: 20px;">Contact Details</h2>
-            <p style="margin: 10px 0; color: #555;"><strong>Name:</strong> ${fullName}</p>
-            <p style="margin: 10px 0; color: #555;"><strong>Email:</strong> <a href="mailto:${email}" style="color: #B8860B;">${email}</a></p>
-            ${phone ? `<p style="margin: 10px 0; color: #555;"><strong>Phone:</strong> <a href="tel:${phone}" style="color: #B8860B;">${phone}</a></p>` : ''}
+            <p style="margin: 10px 0; color: #555;"><strong>Name:</strong> ${safeFullName}</p>
+            <p style="margin: 10px 0; color: #555;"><strong>Email:</strong> <a href="mailto:${safeEmail}" style="color: #B8860B;">${safeEmail}</a></p>
+            ${phone ? `<p style="margin: 10px 0; color: #555;"><strong>Phone:</strong> ${phoneHtml}</p>` : ''}
           </div>
 
           ${message ? `<div style="background: #f9f9f9; padding: 30px;">
             <h2 style="color: #333; font-size: 18px; margin-bottom: 20px;">Message</h2>
-            <p style="color: #555; line-height: 1.6; white-space: pre-wrap;">${message}</p>
+            <p style="color: #555; line-height: 1.6; white-space: pre-wrap;">${safeMessage}</p>
           </div>` : ""}
 
           <p style="color: #999; font-size: 12px; margin-top: 30px; text-align: center;">
@@ -98,11 +117,11 @@ const handler = async (req: Request): Promise<Response> => {
         : "Thank You for Contacting Beau Monde Builders",
       html: `
         <div style="font-family: Georgia, serif; max-width: 600px; margin: 0 auto; padding: 40px 20px;">
-          <h1 style="color: #B8860B; font-weight: 300; font-size: 28px; margin-bottom: 30px;">Thank You, ${firstName}</h1>
+          <h1 style="color: #B8860B; font-weight: 300; font-size: 28px; margin-bottom: 30px;">Thank You, ${safeFirstName}</h1>
 
           <p style="color: #555; line-height: 1.8; font-size: 16px;">
             ${isStyleBook && style
-              ? `We've noted your interest in <strong>${style}</strong> and appreciate you reaching out to Beau Monde Builders.`
+              ? `We've noted your interest in <strong>${safeStyle}</strong> and appreciate you reaching out to Beau Monde Builders.`
               : "We have received your message and appreciate you reaching out to Beau Monde Builders."}
           </p>
 
