@@ -25,6 +25,13 @@ function generateToken(): string {
     .join('')
 }
 
+function acceptedResponse(): Response {
+  return new Response(JSON.stringify({ success: true, queued: true }), {
+    status: 200,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  })
+}
+
 // Auth note: this function uses verify_jwt = true in config.toml, so Supabase's
 // gateway validates the caller's JWT (anon or service_role) before the request
 // reaches this code. No in-function auth check is needed.
@@ -117,14 +124,30 @@ Deno.serve(async (req) => {
     )
   }
 
+  // 2. Render React Email template to HTML and plain text
+  const html = await renderAsync(
+    React.createElement(template.component, templateData)
+  )
+  const plainText = await renderAsync(
+    React.createElement(template.component, templateData),
+    { plainText: true }
+  )
+
+  // Resolve subject — supports static string or dynamic function
+  const resolvedSubject =
+    typeof template.subject === 'function'
+      ? template.subject(templateData)
+      : template.subject
+
   // Create Supabase client with service role (bypasses RLS)
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
+  const normalizedEmail = effectiveRecipient.toLowerCase()
 
-  // 2. Check suppression list (fail-closed: if we can't verify, don't send)
+  // 3. Check suppression list (fail-closed: if we can't verify, don't send)
   const { data: suppressed, error: suppressionError } = await supabase
     .from('suppressed_emails')
     .select('id')
-    .eq('email', effectiveRecipient.toLowerCase())
+    .eq('email', normalizedEmail)
     .maybeSingle()
 
   if (suppressionError) {
@@ -141,30 +164,7 @@ Deno.serve(async (req) => {
     )
   }
 
-  if (suppressed) {
-    // Log the suppressed attempt
-    await supabase.from('email_send_log').insert({
-      message_id: messageId,
-      template_name: templateName,
-      recipient_email: effectiveRecipient,
-      status: 'suppressed',
-    })
-
-    console.log('Email suppressed', { effectiveRecipient, templateName })
-    return new Response(
-      JSON.stringify({ success: false, reason: 'email_suppressed' }),
-      {
-        status: 200,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      }
-    )
-  }
-
-  // 3. Get or create unsubscribe token (one token per email address)
-  const normalizedEmail = effectiveRecipient.toLowerCase()
-  let unsubscribeToken: string
-
-  // Check for existing token for this email
+  // 4. Look up the unsubscribe token (one token per email address)
   const { data: existingToken, error: tokenLookupError } = await supabase
     .from('email_unsubscribe_tokens')
     .select('token, used_at')
@@ -192,10 +192,36 @@ Deno.serve(async (req) => {
     )
   }
 
-  if (existingToken && !existingToken.used_at) {
+  // A used token means the address unsubscribed even if it is missing from
+  // the suppressed list (safety fallback).
+  const tokenUsed = Boolean(existingToken?.used_at)
+
+  if (suppressed || tokenUsed) {
+    await supabase.from('email_send_log').insert({
+      message_id: messageId,
+      template_name: templateName,
+      recipient_email: effectiveRecipient,
+      status: 'suppressed',
+      error_message: suppressed
+        ? null
+        : 'Unsubscribe token used but email missing from suppressed list',
+    })
+
+    console.log('Email suppressed', {
+      effectiveRecipient,
+      templateName,
+      tokenUsed,
+    })
+    // Callers are public (anon key): a suppressed recipient must get the same
+    // response as an accepted one so suppression status is not disclosed.
+    return acceptedResponse()
+  }
+
+  let unsubscribeToken: string
+  if (existingToken) {
     // Reuse existing unused token
     unsubscribeToken = existingToken.token
-  } else if (!existingToken) {
+  } else {
     // Create new token — upsert handles concurrent inserts gracefully
     unsubscribeToken = generateToken()
     const { error: tokenError } = await supabase
@@ -254,43 +280,7 @@ Deno.serve(async (req) => {
       )
     }
     unsubscribeToken = storedToken.token
-  } else {
-    // Token exists but is already used — email should have been caught by suppression check above.
-    // This is a safety fallback; log and skip sending.
-    console.warn('Unsubscribe token already used but email not suppressed', {
-      email: normalizedEmail,
-    })
-    await supabase.from('email_send_log').insert({
-      message_id: messageId,
-      template_name: templateName,
-      recipient_email: effectiveRecipient,
-      status: 'suppressed',
-      error_message:
-        'Unsubscribe token used but email missing from suppressed list',
-    })
-    return new Response(
-      JSON.stringify({ success: false, reason: 'email_suppressed' }),
-      {
-        status: 200,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      }
-    )
   }
-
-  // 4. Render React Email template to HTML and plain text
-  const html = await renderAsync(
-    React.createElement(template.component, templateData)
-  )
-  const plainText = await renderAsync(
-    React.createElement(template.component, templateData),
-    { plainText: true }
-  )
-
-  // Resolve subject — supports static string or dynamic function
-  const resolvedSubject =
-    typeof template.subject === 'function'
-      ? template.subject(templateData)
-      : template.subject
 
   // 5. Enqueue the pre-rendered email for async processing by the dispatcher.
   // The dispatcher (process-email-queue) handles sending, retries, and rate-limit backoff.
@@ -344,11 +334,5 @@ Deno.serve(async (req) => {
 
   console.log('Transactional email enqueued', { templateName, effectiveRecipient })
 
-  return new Response(
-    JSON.stringify({ success: true, queued: true }),
-    {
-      status: 200,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    }
-  )
+  return acceptedResponse()
 })
