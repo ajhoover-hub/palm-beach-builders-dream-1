@@ -1,0 +1,6 @@
+{
+  "imports": {
+    "npm:@supabase/supabase-js@2": "npm:@supabase/supabase-js@2.120.0",
+    "npm:@supabase/supabase-js@2/cors": "npm:@supabase/supabase-js@2.120.0/cors"
+  }
+}
