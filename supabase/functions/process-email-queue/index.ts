@@ -113,11 +113,21 @@ Deno.serve(async (req) => {
 
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
-  // 1. Check rate-limit cooldown and read queue config
-  const { data: state } = await supabase
+  // 1. Check rate-limit cooldown and read queue config.
+  // retry_after_until pauses every queue (set when auth mail is rate limited);
+  // transactional_retry_after_until pauses only transactional_emails, so public
+  // inquiry traffic cannot hold back auth mail.
+  let { data: state, error: stateError } = await supabase
     .from('email_send_state')
-    .select('retry_after_until, batch_size, send_delay_ms, auth_email_ttl_minutes, transactional_email_ttl_minutes')
+    .select('retry_after_until, transactional_retry_after_until, batch_size, send_delay_ms, auth_email_ttl_minutes, transactional_email_ttl_minutes')
     .single()
+
+  if (stateError) {
+    ;({ data: state } = await supabase
+      .from('email_send_state')
+      .select('retry_after_until, batch_size, send_delay_ms, auth_email_ttl_minutes, transactional_email_ttl_minutes')
+      .single())
+  }
 
   if (state?.retry_after_until && new Date(state.retry_after_until) > new Date()) {
     return new Response(
@@ -134,9 +144,15 @@ Deno.serve(async (req) => {
   }
 
   let totalProcessed = 0
+  const transactionalCooldownActive = Boolean(
+    state?.transactional_retry_after_until &&
+      new Date(state.transactional_retry_after_until) > new Date()
+  )
 
   // 2. Process auth_emails first (priority), then transactional_emails
   for (const queue of ['auth_emails', 'transactional_emails']) {
+    if (queue === 'transactional_emails' && transactionalCooldownActive) continue
+
     const { data: messages, error: readError } = await supabase.rpc('read_email_batch', {
       queue_name: queue,
       batch_size: batchSize,
@@ -307,15 +323,32 @@ Deno.serve(async (req) => {
           })
 
           const retryAfterSecs = getRetryAfterSeconds(error)
-          await supabase
+          const retryAfterUntil = new Date(
+            Date.now() + retryAfterSecs * 1000
+          ).toISOString()
+          const cooldownColumn =
+            queue === 'transactional_emails'
+              ? 'transactional_retry_after_until'
+              : 'retry_after_until'
+          const { error: cooldownError } = await supabase
             .from('email_send_state')
             .update({
-              retry_after_until: new Date(
-                Date.now() + retryAfterSecs * 1000
-              ).toISOString(),
+              [cooldownColumn]: retryAfterUntil,
               updated_at: new Date().toISOString(),
             })
             .eq('id', 1)
+          if (cooldownError && cooldownColumn !== 'retry_after_until') {
+            console.error('Failed to record transactional cooldown, pausing all queues', {
+              error: cooldownError,
+            })
+            await supabase
+              .from('email_send_state')
+              .update({
+                retry_after_until: retryAfterUntil,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', 1)
+          }
 
           // Stop processing — remaining messages stay in queue (VT expires, retried next cycle)
           return new Response(

@@ -29,6 +29,77 @@ function generateToken(): string {
 // gateway validates the caller's JWT (anon or service_role) before the request
 // reaches this code. No in-function auth check is needed.
 
+// The anon key ships in the site bundle, so anyone can call this function.
+// Each call enqueues a message, so enqueues are capped per caller and overall
+// to keep the queue small enough to drain before the transactional TTL.
+const ENQUEUE_WINDOW_SECONDS = 10 * 60
+const MAX_ENQUEUES_PER_CALLER = 6
+const MAX_ENQUEUES_GLOBAL = 120
+
+// Used only when the claim_email_enqueue_slot RPC is unavailable (e.g. the
+// migration has not been applied yet). Per-isolate, so it is a weaker limit.
+const fallbackBuckets = new Map<string, { windowStart: number; count: number }>()
+
+function claimFallbackSlot(bucket: string, maxRequests: number): boolean {
+  const windowMs = ENQUEUE_WINDOW_SECONDS * 1000
+  const windowStart = Math.floor(Date.now() / windowMs) * windowMs
+  for (const [key, entry] of fallbackBuckets) {
+    if (entry.windowStart !== windowStart) fallbackBuckets.delete(key)
+  }
+  const entry = fallbackBuckets.get(bucket)
+  if (!entry) {
+    fallbackBuckets.set(bucket, { windowStart, count: 1 })
+    return 1 <= maxRequests
+  }
+  entry.count += 1
+  return entry.count <= maxRequests
+}
+
+async function claimEnqueueSlot(
+  supabase: ReturnType<typeof createClient>,
+  bucket: string,
+  maxRequests: number
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc('claim_email_enqueue_slot', {
+    p_bucket: bucket,
+    p_window_seconds: ENQUEUE_WINDOW_SECONDS,
+    p_max_requests: maxRequests,
+  })
+  if (error || typeof data !== 'boolean') {
+    console.error('Enqueue rate limit RPC failed, using in-memory limit', { error })
+    return claimFallbackSlot(bucket, maxRequests)
+  }
+  return data
+}
+
+async function getCallerKey(req: Request): Promise<string> {
+  const ip =
+    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    req.headers.get('x-real-ip')?.trim() ||
+    'unknown'
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(ip.toLowerCase())
+  )
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+function tooManyRequests(): Response {
+  return new Response(
+    JSON.stringify({ error: 'Too many requests. Please try again later.' }),
+    {
+      status: 429,
+      headers: {
+        ...corsHeaders,
+        'Content-Type': 'application/json',
+        'Retry-After': String(ENQUEUE_WINDOW_SECONDS),
+      },
+    }
+  )
+}
+
 Deno.serve(async (req) => {
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
@@ -119,6 +190,16 @@ Deno.serve(async (req) => {
 
   // Create Supabase client with service role (bypasses RLS)
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
+
+  const callerKey = await getCallerKey(req)
+  if (!(await claimEnqueueSlot(supabase, `caller:${callerKey}`, MAX_ENQUEUES_PER_CALLER))) {
+    console.warn('Enqueue rate limit exceeded for caller', { templateName })
+    return tooManyRequests()
+  }
+  if (!(await claimEnqueueSlot(supabase, 'global', MAX_ENQUEUES_GLOBAL))) {
+    console.warn('Global enqueue rate limit exceeded', { templateName })
+    return tooManyRequests()
+  }
 
   // 2. Check suppression list (fail-closed: if we can't verify, don't send)
   const { data: suppressed, error: suppressionError } = await supabase
