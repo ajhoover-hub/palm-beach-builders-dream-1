@@ -1,0 +1,6 @@
+{
+  "imports": {
+    "npm:@lovable.dev/email-js": "./lovable_email_stub.ts",
+    "npm:@supabase/supabase-js@2": "./supabase_stub.ts"
+  }
+}
