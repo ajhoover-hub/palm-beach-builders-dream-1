@@ -3,6 +3,7 @@ import { renderAsync } from 'npm:@react-email/components@0.0.22'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors'
 import { TEMPLATES } from '../_shared/transactional-email-templates/registry.ts'
+import { mailboxKey, plainAddress } from '../_shared/email-address.ts'
 
 // Configuration baked in at scaffold time — do NOT change these manually.
 // To update, re-run the email domain setup flow.
@@ -117,15 +118,29 @@ Deno.serve(async (req) => {
     )
   }
 
+  const recipientAddress = plainAddress(effectiveRecipient)
+  const recipientKey = mailboxKey(effectiveRecipient)
+  if (!recipientAddress || !recipientKey) {
+    return new Response(
+      JSON.stringify({ error: 'recipientEmail must be a single email address' }),
+      {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      }
+    )
+  }
+
   // Create Supabase client with service role (bypasses RLS)
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
-  // 2. Check suppression list (fail-closed: if we can't verify, don't send)
-  const { data: suppressed, error: suppressionError } = await supabase
+  // 2. Check suppression list (fail-closed: if we can't verify, don't send).
+  // Rows written before mailbox keys were introduced hold the exact lowercased
+  // address, so match that form too.
+  const { data: suppressedRows, error: suppressionError } = await supabase
     .from('suppressed_emails')
     .select('id')
-    .eq('email', effectiveRecipient.toLowerCase())
-    .maybeSingle()
+    .in('email', [...new Set([recipientKey, recipientAddress])])
+  const suppressed = (suppressedRows ?? []).length > 0
 
   if (suppressionError) {
     console.error('Suppression check failed — refusing to send', {
@@ -160,8 +175,8 @@ Deno.serve(async (req) => {
     )
   }
 
-  // 3. Get or create unsubscribe token (one token per email address)
-  const normalizedEmail = effectiveRecipient.toLowerCase()
+  // 3. Get or create unsubscribe token (one token per mailbox)
+  const normalizedEmail = recipientKey
   let unsubscribeToken: string
 
   // Check for existing token for this email
@@ -307,7 +322,7 @@ Deno.serve(async (req) => {
     queue_name: 'transactional_emails',
     payload: {
       message_id: messageId,
-      to: effectiveRecipient,
+      to: recipientAddress,
       from: `${SITE_NAME} <noreply@${FROM_DOMAIN}>`,
       sender_domain: SENDER_DOMAIN,
       subject: resolvedSubject,
