@@ -78,6 +78,27 @@ async function moveToDlq(
   }
 }
 
+// Suppression rows are stored lowercased (unsubscribe keeps any surrounding
+// whitespace from the token's address), so match both forms.
+async function checkSuppressed(
+  supabase: ReturnType<typeof createClient>,
+  recipient: string
+): Promise<'suppressed' | 'clear' | 'error'> {
+  const lowered = recipient.toLowerCase()
+  const candidates = Array.from(new Set([lowered, lowered.trim()]))
+  const { data, error } = await supabase
+    .from('suppressed_emails')
+    .select('id')
+    .in('email', candidates)
+    .limit(1)
+
+  if (error) {
+    console.error('Suppression check failed — refusing to send', { error })
+    return 'error'
+  }
+  return Array.isArray(data) && data.length > 0 ? 'suppressed' : 'clear'
+}
+
 Deno.serve(async (req) => {
   const apiKey = Deno.env.get('LOVABLE_API_KEY')
   const supabaseUrl = Deno.env.get('SUPABASE_URL')
@@ -246,6 +267,34 @@ Deno.serve(async (req) => {
           }
           continue
         }
+      }
+
+      // Re-check suppression immediately before sending: the recipient may have
+      // unsubscribed (or bounced/complained) after this message was enqueued.
+      if (typeof payload.to !== 'string' || !payload.to.trim()) {
+        await moveToDlq(supabase, queue, msg, 'Missing recipient')
+        continue
+      }
+      const suppression = await checkSuppressed(supabase, payload.to)
+      if (suppression === 'error') {
+        // Fail closed: leave the message invisible until VT expires, then retry.
+        continue
+      }
+      if (suppression === 'suppressed') {
+        await supabase.from('email_send_log').insert({
+          message_id: payload.message_id,
+          template_name: payload.label || queue,
+          recipient_email: payload.to,
+          status: 'suppressed',
+        })
+        const { error: supDelError } = await supabase.rpc('delete_email', {
+          queue_name: queue,
+          message_id: msg.msg_id,
+        })
+        if (supDelError) {
+          console.error('Failed to delete suppressed message from queue', { queue, msg_id: msg.msg_id, error: supDelError })
+        }
+        continue
       }
 
       try {
